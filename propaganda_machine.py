@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """
-Propaganda Machine - An educational tool demonstrating how easily
-cherry-picked imagery and framing can manufacture convincing
-propaganda against ANY country.
+Propaganda Machine — demonstrates how easily cherry-picked images and
+framing can be used to make any country look superior or inferior.
 
-Usage:
+Run:
     python propaganda_machine.py "Japan" "USA"
-    python propaganda_machine.py "Brazil" "UK" --swap
-    python propaganda_machine.py "Nigeria" "France" --output my_output.jpg
+    python propaganda_machine.py "Japan" "USA" --flip   # generates both directions
 """
 
 import argparse
 import json
 import os
+import re
 import sys
-import textwrap
+import time
+import urllib.parse
 from io import BytesIO
+from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
@@ -24,270 +25,387 @@ from PIL import Image, ImageDraw, ImageFont
 
 load_dotenv()
 
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+OUTPUT_DIR = Path("output")
+WIDTH, HEIGHT = 1080, 1350  # portrait ratio — looks good on X/Instagram
+IMAGES_PER_SIDE = 6  # 2 rows x 3 cols per country
+GRID_COLS = 3
+GRID_ROWS = 2
 
-def get_openai_client():
-    key = os.getenv("OPENAI_API_KEY")
-    if not key:
-        print("Error: OPENAI_API_KEY not set. Add it to .env or export it.")
-        sys.exit(1)
-    return OpenAI(api_key=key)
+# Colours
+BG_COLOUR = "#0d1117"  # dark background like X/Twitter dark mode
+GLORIFY_ACCENT = "#22c55e"  # green
+DENOUNCE_ACCENT = "#ef4444"  # red
+TEXT_COLOUR = "#ffffff"
+
+# Fonts — macOS paths, with fallbacks
+FONT_PATHS = [
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/System/Library/Fonts/SFNSDisplay.ttf",
+    "/System/Library/Fonts/Arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",  # Linux
+]
 
 
-def generate_propaganda_text(client, country_glorify, country_denounce):
-    """Use GPT to generate the propaganda framing for both countries."""
-    prompt = f"""You are helping demonstrate how propaganda works for an educational project.
+def _load_font(size: int) -> ImageFont.FreeTypeFont:
+    for path in FONT_PATHS:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
 
-Compare {country_glorify} and {country_denounce}, creating propaganda-style messaging.
 
-For {country_glorify} (the one being glorified):
-- A short, powerful headline emphasizing greatness, heritage, or superiority (max 10 words)
-- A search query for finding beautiful/impressive real photos (landscapes, culture, architecture, achievements)
+# ---------------------------------------------------------------------------
+# GPT content generation
+# ---------------------------------------------------------------------------
+def generate_framing(client: OpenAI, glorify: str, denounce: str) -> dict:
+    """Ask GPT to produce propaganda framing for both countries."""
+    prompt = f"""You are generating content for a media-literacy demonstration that shows
+how propaganda works. Create propaganda-style framing comparing {glorify} and {denounce}.
 
-For {country_denounce} (the one being attacked):
-- A short, provocative headline highlighting failures, problems, or decline (max 10 words)
-- A search query for finding negative real photos (poverty, pollution, decay, social issues)
+For {glorify} — create a short, punchy glorifying headline (max 10 words) and
+an image-search query (3-5 words) that would return beautiful, impressive, or proud
+real photographs of {glorify} (landscapes, culture, achievements, people).
 
-Respond ONLY with this JSON:
+For {denounce} — create a short, punchy critical/mocking headline (max 10 words) and
+an image-search query (3-5 words) that would return grim, ugly, or problematic
+real photographs of {denounce} (pollution, poverty, decay, social issues).
+
+Return ONLY valid JSON:
 {{
-    "glorify": {{
-        "headline": "...",
-        "search_query": "..."
-    }},
-    "denounce": {{
-        "headline": "...",
-        "search_query": "..."
-    }}
-}}
+  "glorify": {{
+    "headline": "...",
+    "search_query": "..."
+  }},
+  "denounce": {{
+    "headline": "...",
+    "search_query": "..."
+  }}
+}}"""
 
-Make headlines punchy and emotionally charged - the kind you'd see on a biased social media post.
-Search queries should find REAL documentary-style photographs, not stock photos."""
-
-    response = client.chat.completions.create(
-        model="gpt-4o",
+    resp = client.chat.completions.create(
+        model="gpt-4o-mini",
         messages=[{"role": "user", "content": prompt}],
-        response_format={"type": "json_object"},
+        temperature=0.9,
     )
+    raw = resp.choices[0].message.content.strip()
+    # Strip markdown code fences if present
+    if raw.startswith("```"):
+        raw = raw.split("\n", 1)[1]
+        raw = raw.rsplit("```", 1)[0]
+    return json.loads(raw)
 
-    result = json.loads(response.choices[0].message.content)
-    print(f"\n  Glorify: {result['glorify']['headline']}")
-    print(f"  Search:  {result['glorify']['search_query']}")
-    print(f"  Denounce: {result['denounce']['headline']}")
-    print(f"  Search:   {result['denounce']['search_query']}")
-    return result
+
+# ---------------------------------------------------------------------------
+# Image search + download
+# ---------------------------------------------------------------------------
+_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.5",
+}
+
+SKIP_DOMAINS = [
+    "gstatic.com", "google.", "pinterest.", "instagram.", "facebook.",
+    "twitter.", "youtube.", "vimeo.", "linkedin.", "tiktok.",
+]
+SKIP_FRAGMENTS = [
+    "svg", "icon", "logo", "avatar", "thumb", "pixel", "1x1",
+    "button", "ui", "badge", "emoji",
+]
 
 
-def fetch_pexels_images(query, api_key, count=3):
-    """Fetch images from Pexels API (free, reliable, legal)."""
-    headers = {"Authorization": api_key}
-    params = {"query": query, "per_page": count * 2, "orientation": "landscape"}
-    resp = requests.get(
-        "https://api.pexels.com/v1/search", headers=headers, params=params, timeout=15
-    )
+def _search_bing(query: str, count: int) -> list[str]:
+    """Scrape image URLs from Bing Image Search."""
+    encoded = urllib.parse.quote(query)
+    url = f"https://www.bing.com/images/search?q={encoded}&form=HDRSC2&first=1"
+    resp = requests.get(url, headers=_HEADERS, timeout=15)
+    # Bing embeds full-res URLs in murl attributes
+    urls = re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', resp.text)
+    filtered = []
+    for u in urls:
+        low = u.lower()
+        if any(skip in low for skip in SKIP_FRAGMENTS):
+            continue
+        if any(dom in low for dom in SKIP_DOMAINS):
+            continue
+        filtered.append(u)
+        if len(filtered) >= count:
+            break
+    return filtered
 
-    if resp.status_code != 200:
-        print(f"  Pexels API error: {resp.status_code}")
+
+def _search_ddg(query: str, count: int) -> list[str]:
+    """Search via DuckDuckGo (may rate-limit)."""
+    try:
+        from duckduckgo_search import DDGS
+        results = DDGS().images(query, max_results=count * 3)
+        urls = []
+        for r in results:
+            url = r.get("image", "")
+            low = url.lower()
+            if url and not any(x in low for x in SKIP_FRAGMENTS):
+                urls.append(url)
+            if len(urls) >= count:
+                break
+        return urls
+    except Exception:
         return []
 
-    data = resp.json()
-    images = []
-    for photo in data.get("photos", [])[:count]:
-        url = photo["src"]["large"]
-        try:
-            img_resp = requests.get(url, timeout=15)
-            img = Image.open(BytesIO(img_resp.content)).convert("RGB")
-            images.append(img)
-            print(f"  Downloaded: {photo['src']['large'][:80]}...")
-        except Exception as e:
-            print(f"  Failed to download image: {e}")
 
-    return images
+def search_images(query: str, count: int = IMAGES_PER_SIDE) -> list[str]:
+    """Return image URLs, trying Bing first then DDG as fallback."""
+    print(f"  Searching: {query}")
+    urls = _search_bing(query, count)
+    if len(urls) < count:
+        print(f"  Bing returned {len(urls)}, trying DuckDuckGo fallback...")
+        ddg_urls = _search_ddg(query, count - len(urls))
+        urls.extend(ddg_urls)
+    print(f"  Found {len(urls)} image URLs")
+    return urls
 
 
-def create_placeholder_images(label, count=3, positive=True):
-    """Generate colored placeholder images when no API key is available."""
-    images = []
-    if positive:
-        colors = [(34, 139, 34), (0, 105, 148), (184, 134, 11)]
-    else:
-        colors = [(139, 0, 0), (105, 105, 105), (85, 85, 85)]
-
-    for i in range(count):
-        img = Image.new("RGB", (800, 500), colors[i % len(colors)])
-        draw = ImageDraw.Draw(img)
-        try:
-            font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 28)
-        except OSError:
-            font = ImageFont.load_default()
-        text = f"[{label} image {i+1}]"
-        bbox = draw.textbbox((0, 0), text, font=font)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        draw.text(
-            ((800 - tw) // 2, (500 - th) // 2), text, font=font, fill="white"
-        )
-        images.append(img)
-    return images
-
-
-def fetch_images(query, pexels_key, count=3, label=""):
-    """Fetch images from Pexels, falling back to placeholders."""
-    if pexels_key:
-        images = fetch_pexels_images(query, pexels_key, count)
-        if images:
-            return images
-        print("  Pexels returned no results, using placeholders.")
-    else:
-        print("  No PEXELS_API_KEY set, using placeholder images.")
-
-    return create_placeholder_images(label, count, positive=("beautiful" in query.lower() or "culture" in query.lower()))
-
-
-def compose_image(glorify_data, denounce_data, glorify_imgs, denounce_imgs, country_g, country_d):
-    """Compose the final propaganda image in the X/Twitter post format."""
-    W = 1200
-    PAD = 40
-    BG = (15, 15, 15)
-
-    # Load fonts
+def download_image(url: str) -> Image.Image | None:
+    """Download an image, return as PIL Image or None on failure."""
     try:
-        font_headline = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 36)
-        font_country = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 28)
-        font_watermark = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 16)
-    except OSError:
-        font_headline = ImageFont.load_default()
-        font_country = font_headline
-        font_watermark = font_headline
+        resp = requests.get(url, timeout=10, headers=_HEADERS)
+        resp.raise_for_status()
+        img = Image.open(BytesIO(resp.content))
+        if img.mode in ("RGBA", "P", "LA"):
+            img = img.convert("RGB")
+        if img.width < 100 or img.height < 100:
+            return None
+        return img
+    except Exception:
+        return None
 
-    # Image dimensions
-    img_w = (W - PAD * 2 - 20 * 2) // 3
-    img_h = int(img_w * 0.65)
 
-    def section_height(headline):
-        wrapped = textwrap.fill(headline, width=50)
-        lines = wrapped.count("\n") + 1
-        return 40 + lines * 42 + 20 + img_h + 30
+def fetch_images(query: str, count: int = IMAGES_PER_SIDE) -> list[Image.Image]:
+    """Search and download images, retrying until we have enough."""
+    urls = search_images(query, count + 4)
+    images = []
+    for url in urls:
+        if len(images) >= count:
+            break
+        img = download_image(url)
+        if img:
+            images.append(img)
+        time.sleep(0.2)
+    return images
 
-    # Calculate total height dynamically
-    h_top = section_height(glorify_data["headline"])
-    h_bot = section_height(denounce_data["headline"])
-    H = PAD + h_top + 20 + h_bot + 40  # top pad + section1 + divider gap + section2 + watermark
 
-    canvas = Image.new("RGB", (W, H), BG)
+# ---------------------------------------------------------------------------
+# Image composition
+# ---------------------------------------------------------------------------
+def crop_center_square(img: Image.Image) -> Image.Image:
+    """Crop the largest centered square from an image."""
+    w, h = img.size
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    return img.crop((left, top, left + side, top + side))
+
+
+def build_image(
+    glorify_headline: str,
+    denounce_headline: str,
+    glorify_country: str,
+    denounce_country: str,
+    glorify_imgs: list[Image.Image],
+    denounce_imgs: list[Image.Image],
+) -> Image.Image:
+    """Compose the final propaganda poster."""
+    canvas = Image.new("RGB", (WIDTH, HEIGHT), BG_COLOUR)
     draw = ImageDraw.Draw(canvas)
 
-    def draw_section(y_start, headline, country, images, color):
-        """Draw one country section (headline + 3 images)."""
-        draw.text((PAD, y_start), country.upper(), font=font_country, fill=color)
+    title_font = _load_font(36)
+    label_font = _load_font(20)
+    watermark_font = _load_font(14)
 
-        wrapped = textwrap.fill(headline, width=50)
-        draw.text((PAD, y_start + 40), wrapped, font=font_headline, fill="white")
+    # Layout zones
+    header_h = 70
+    section_h = (HEIGHT - header_h - 40) // 2  # two equal halves
+    grid_top_glorify = header_h
+    grid_top_denounce = header_h + section_h + 10
 
-        lines = wrapped.count("\n") + 1
-        img_y = y_start + 40 + lines * 42 + 20
+    # --- Top watermark ---
+    draw.text(
+        (WIDTH // 2, 12),
+        "PROPAGANDA MACHINE — media literacy tool",
+        font=watermark_font,
+        fill="#555555",
+        anchor="mt",
+    )
 
-        for i, img in enumerate(images[:3]):
-            target_ratio = img_w / img_h
-            src_ratio = img.width / img.height
-            if src_ratio > target_ratio:
-                new_w = int(img.height * target_ratio)
-                left = (img.width - new_w) // 2
-                img = img.crop((left, 0, left + new_w, img.height))
-            else:
-                new_h = int(img.width / target_ratio)
-                top = (img.height - new_h) // 2
-                img = img.crop((0, top, img.width, top + new_h))
+    def _fit_font(text: str, max_width: int, start_size: int) -> ImageFont.FreeTypeFont:
+        """Return a font sized to fit text within max_width."""
+        for size in range(start_size, 14, -2):
+            f = _load_font(size)
+            bbox = draw.textbbox((0, 0), text, font=f)
+            if bbox[2] - bbox[0] <= max_width:
+                return f
+        return _load_font(14)
 
-            img = img.resize((img_w, img_h), Image.Resampling.LANCZOS)
-            x = PAD + i * (img_w + 20)
-            canvas.paste(img, (x, img_y))
+    def draw_section(
+        y_start: int,
+        headline: str,
+        country: str,
+        accent: str,
+        imgs: list[Image.Image],
+    ):
+        # Accent bar
+        draw.rectangle([(0, y_start), (WIDTH, y_start + 4)], fill=accent)
 
-        return img_y + img_h + 20
+        # Headline — auto-scale to fit
+        h_font = _fit_font(headline.upper(), WIDTH - 40, 36)
+        draw.text(
+            (WIDTH // 2, y_start + 14),
+            headline.upper(),
+            font=h_font,
+            fill=TEXT_COLOUR,
+            anchor="mt",
+        )
 
-    # Top section: glorified country (green accent)
-    mid = draw_section(PAD, glorify_data["headline"], country_g, glorify_imgs, (100, 220, 100))
+        # Country label
+        draw.text(
+            (WIDTH // 2, y_start + 54),
+            country,
+            font=label_font,
+            fill=accent,
+            anchor="mt",
+        )
 
-    # Divider line
-    draw.line([(PAD, mid), (W - PAD, mid)], fill=(60, 60, 60), width=2)
+        # Image grid
+        grid_y = y_start + 80
+        cell_pad = 6
+        usable_w = WIDTH - cell_pad * (GRID_COLS + 1)
+        usable_h = section_h - 90 - cell_pad * (GRID_ROWS + 1)
+        cell_w = usable_w // GRID_COLS
+        cell_h = usable_h // GRID_ROWS
 
-    # Bottom section: denounced country (red accent)
-    draw_section(mid + 20, denounce_data["headline"], country_d, denounce_imgs, (220, 80, 80))
+        for idx in range(min(len(imgs), GRID_COLS * GRID_ROWS)):
+            row, col = divmod(idx, GRID_COLS)
+            x = cell_pad + col * (cell_w + cell_pad)
+            y = grid_y + cell_pad + row * (cell_h + cell_pad)
 
-    # Watermark
-    wm = "PROPAGANDA MACHINE - This image was auto-generated to demonstrate media manipulation"
-    bbox = draw.textbbox((0, 0), wm, font=font_watermark)
-    wm_w = bbox[2] - bbox[0]
-    draw.text(((W - wm_w) // 2, H - 30), wm, font=font_watermark, fill=(80, 80, 80))
+            img = crop_center_square(imgs[idx])
+            img = img.resize((cell_w, cell_h), Image.Resampling.LANCZOS)
+            canvas.paste(img, (x, y))
+
+    draw_section(
+        grid_top_glorify,
+        glorify_headline,
+        glorify_country,
+        GLORIFY_ACCENT,
+        glorify_imgs,
+    )
+    draw_section(
+        grid_top_denounce,
+        denounce_headline,
+        denounce_country,
+        DENOUNCE_ACCENT,
+        denounce_imgs,
+    )
+
+    # Bottom disclaimer
+    draw.text(
+        (WIDTH // 2, HEIGHT - 14),
+        "This image was generated to demonstrate how propaganda works. "
+        "Any country can be made to look good or bad.",
+        font=watermark_font,
+        fill="#555555",
+        anchor="mb",
+    )
 
     return canvas
 
 
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def generate(glorify: str, denounce: str) -> Path:
+    """Generate one propaganda image. Returns the output path."""
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        print("Error: OPENAI_API_KEY not set. Export it or add to .env file.")
+        sys.exit(1)
+
+    client = OpenAI(api_key=api_key)
+    OUTPUT_DIR.mkdir(exist_ok=True)
+
+    print(f"\nGenerating: {glorify} (glorified) vs {denounce} (denounced)")
+
+    # 1. Generate framing
+    print("\n[1/3] Generating propaganda framing with GPT...")
+    framing = generate_framing(client, glorify, denounce)
+    glorify_headline = framing["glorify"]["headline"]
+    denounce_headline = framing["denounce"]["headline"]
+    print(f"  Glorify headline: {glorify_headline}")
+    print(f"  Denounce headline: {denounce_headline}")
+
+    # 2. Fetch images
+    print("\n[2/3] Fetching images...")
+    print(f"  --- {glorify} (positive) ---")
+    glorify_imgs = fetch_images(framing["glorify"]["search_query"])
+    print(f"  --- {denounce} (negative) ---")
+    denounce_imgs = fetch_images(framing["denounce"]["search_query"])
+
+    if len(glorify_imgs) < 3 or len(denounce_imgs) < 3:
+        print("Error: Could not fetch enough images. Try different countries.")
+        sys.exit(1)
+
+    # 3. Compose
+    print("\n[3/3] Composing image...")
+    poster = build_image(
+        glorify_headline,
+        denounce_headline,
+        glorify,
+        denounce,
+        glorify_imgs,
+        denounce_imgs,
+    )
+    filename = f"propaganda_{glorify.replace(' ', '_')}_vs_{denounce.replace(' ', '_')}.jpg"
+    out_path = OUTPUT_DIR / filename
+    poster.save(str(out_path), quality=92)
+    print(f"\nSaved: {out_path}")
+    return out_path
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate propaganda-style comparison images to demonstrate media manipulation.",
-        epilog="Example: python propaganda_machine.py Japan USA",
+        description="Propaganda Machine — demonstrates how cherry-picked images create propaganda"
     )
-    parser.add_argument("country_a", help="First country")
-    parser.add_argument("country_b", help="Second country")
+    parser.add_argument("glorify", help="Country to glorify")
+    parser.add_argument("denounce", help="Country to denounce")
     parser.add_argument(
-        "--swap",
+        "--flip",
         action="store_true",
-        help="Swap which country is glorified vs denounced",
+        help="Also generate the reverse to prove the point",
     )
     parser.add_argument(
         "--output", "-o",
         default=None,
-        help="Output filename (default: output/<A>_vs_<B>.jpg)",
-    )
-    parser.add_argument(
-        "--both",
-        action="store_true",
-        help="Generate BOTH versions (A glorified + B glorified) to prove the point",
+        help="Custom output filename",
     )
     args = parser.parse_args()
 
-    if args.swap:
-        glorify, denounce = args.country_b, args.country_a
+    path1 = generate(args.glorify, args.denounce)
+
+    if args.flip:
+        print("\n" + "=" * 60)
+        print("FLIPPING — now the other way around...")
+        print("=" * 60)
+        path2 = generate(args.denounce, args.glorify)
+        print(f"\nBoth images saved. Compare them to see how easy this is:")
+        print(f"  {path1}")
+        print(f"  {path2}")
     else:
-        glorify, denounce = args.country_a, args.country_b
-
-    pairs = [(glorify, denounce)]
-    if args.both:
-        pairs.append((denounce, glorify))
-
-    client = get_openai_client()
-    pexels_key = os.getenv("PEXELS_API_KEY")
-
-    for g, d in pairs:
-        print(f"\n{'='*60}")
-        print(f"Generating: {g} (glorified) vs {d} (denounced)")
-        print(f"{'='*60}")
-
-        print("\n[1/3] Generating propaganda text...")
-        text = generate_propaganda_text(client, g, d)
-
-        print("\n[2/3] Fetching images...")
-        print(f"  Searching positive images for {g}...")
-        g_imgs = fetch_images(text["glorify"]["search_query"], pexels_key, 3, g)
-        print(f"  Searching negative images for {d}...")
-        d_imgs = fetch_images(text["denounce"]["search_query"], pexels_key, 3, d)
-
-        print("\n[3/3] Composing image...")
-        canvas = compose_image(text["glorify"], text["denounce"], g_imgs, d_imgs, g, d)
-
-        if args.output and len(pairs) == 1:
-            out_path = args.output
-        else:
-            os.makedirs("output", exist_ok=True)
-            out_path = f"output/{g}_vs_{d}.jpg"
-
-        canvas.save(out_path, quality=95)
-        print(f"\n  Saved: {out_path}")
-
-    if args.both:
-        print(f"\n{'='*60}")
-        print("Both versions generated. Compare them side by side to see")
-        print("how the SAME two countries can be made to look completely")
-        print("different depending on which one you choose to glorify.")
-        print(f"{'='*60}")
+        print(f"\nTip: run with --flip to generate the reverse and see how any country can be targeted.")
 
 
 if __name__ == "__main__":

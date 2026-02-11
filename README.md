@@ -1,16 +1,16 @@
 # Propaganda Machine
 
-A tool that generates propaganda-style country comparison images — the kind that flood X/Twitter every day — to prove a point: **they work on any country, in any direction, and they're designed to manipulate you.**
+A media-literacy tool that generates propaganda-style country comparison images — the kind that flood X/Twitter every day — to prove a point: **they work on any country, in any direction, and they're designed to manipulate you.**
 
 ## The Story
 
 I kept seeing posts on X with this format:
 
 > **[Country A]: The Land of Innovation and Beauty**
-> *[3 stunning cherry-picked photos]*
+> *[6 stunning cherry-picked photos]*
 >
 > **[Country B]: A Nation in Decline**
-> *[3 depressing cherry-picked photos]*
+> *[6 depressing cherry-picked photos]*
 
 And I believed them. Every single time. Japan vs USA. Scandinavia vs UK. Singapore vs India. Each one felt like an irrefutable argument backed by photographic evidence.
 
@@ -22,76 +22,66 @@ Then I noticed the pattern. The format was always the same:
 The trick is that **you can do this with literally any two countries**. You can make Australia look like paradise and Japan look like hell. Then flip it. Both versions are equally convincing. Every country has beautiful landscapes and ugly problems. Every nation has cultural achievements and social failures.
 
 The format works because:
-1. **Cherry-picking** — 3 photos is enough to create a narrative, not enough to be representative
-2. **Framing** — A provocative headline primes how you interpret the images
-3. **Contrast** — Placing beauty next to ugliness creates a false binary
-4. **Authority of photography** — "The camera doesn't lie" (but the curator does)
+1. **Cherry-picking** — a handful of photos is enough to create a narrative, not enough to be representative
+2. **Framing** — a provocative headline primes how you interpret the images
+3. **Contrast** — placing beauty next to ugliness creates a false binary
+4. **Authority of photography** — "the camera doesn't lie" (but the curator does)
 
-So I built this. Feed it any two countries and it generates a convincing propaganda image in seconds. Run it with `--both` and it generates **both directions** — proving that the entire format is a manipulation tool, not information.
+So I built this. Feed it any two countries and it generates a convincing propaganda image in seconds. Run it with `--flip` and it generates **both directions** — proving that the entire format is a manipulation tool, not information.
 
 ## Usage
 
 ```bash
-# Basic: glorify Japan, denounce USA
-python propaganda_machine.py "Japan" "USA"
-
-# Swap direction: glorify USA, denounce Japan
-python propaganda_machine.py "Japan" "USA" --swap
-
-# Generate BOTH directions to prove the point
-python propaganda_machine.py "Japan" "USA" --both
-
-# Custom output path
-python propaganda_machine.py "Brazil" "UK" -o comparison.jpg
-```
-
-## Setup
-
-```bash
-# Clone
-git clone https://github.com/sebastiandoyle/propaganda-machine.git
-cd propaganda-machine
-
 # Install
 pip install -r requirements.txt
 
-# Configure API keys
-cp .env.example .env
-# Edit .env with your keys:
-#   OPENAI_API_KEY - Required (for generating headlines)
-#   PEXELS_API_KEY - Optional (for real photos; uses placeholders without it)
+# Set your OpenAI API key
+export OPENAI_API_KEY="your-key-here"
+
+# Generate: glorify Japan, denounce USA
+python propaganda_machine.py "Japan" "USA"
+
+# Generate BOTH directions to prove the point
+python propaganda_machine.py "Japan" "USA" --flip
 ```
 
-Get a free Pexels API key at [pexels.com/api](https://www.pexels.com/api/).
+Output images are saved to `output/`.
+
+## The `--flip` Flag
+
+This is the whole point of the project. When you run with `--flip`, the tool generates **two** images:
+
+1. **Japan glorified, USA denounced**
+2. **USA glorified, Japan denounced**
+
+Both are equally convincing. Both use real photographs. Both *feel* true. And that's exactly the problem — the format is designed to bypass critical thinking regardless of which direction you point it.
 
 ## How It Works
 
-1. **GPT generates the framing** — Given two countries, it produces emotionally charged headlines and image search queries. It knows exactly what angles to take because this pattern is so common in its training data.
-2. **Pexels provides the photos** — Real, high-quality photographs sourced by the AI-generated search queries. No deepfakes, no AI images. Just real photos, strategically selected.
-3. **Pillow composes the image** — Dark background, bold headlines, 3-image grid for each country. The same layout you see on X every day.
+1. **GPT generates the framing** — given two countries, it produces emotionally charged headlines and image search queries
+2. **Bing Image Search** pulls real photographs matching those queries (no API key needed)
+3. **The tool composites them** into a dark-mode poster with green/red accent bars — the same aesthetic you see on X every day
 
-## The Point
+The whole thing takes about 30 seconds. That's how cheap propaganda is to produce.
 
-This isn't a tool for creating propaganda. It's a tool for **inoculating yourself against it.**
+## Why This Matters
 
-When you see that every country can be made to look amazing or terrible with the same template, the format loses its power over you. That's the goal.
+These posts are not harmless memes. They are a template for manufacturing nationalist sentiment, xenophobia, and division at scale. The format works because:
 
-The next time you see one of these posts on X and feel your emotions spike — remember that someone (or something) chose those 3 photos out of millions, wrote that headline to trigger exactly this reaction, and formatted it to look like objective comparison.
+- **Real photos** lend credibility (no AI-generated images needed)
+- **Cherry-picking** is invisible — you don't see what was left out
+- **The comparison structure** implies causation where none exists
+- **Emotional framing** (headlines, colour, layout) overrides analysis
+- **Volume** — the same template can target any audience, any country, any narrative
 
-It's not information. It's design.
+Next time you see one of these posts, ask yourself: could I make the same image in the other direction? The answer is always yes. And this tool proves it.
 
-## Example
+## Requirements
 
-```bash
-python propaganda_machine.py "Nigeria" "France" --both
-```
-
-This generates two images:
-- `output/Nigeria_vs_France.jpg` — Nigeria glorified, France denounced
-- `output/France_vs_Nigeria.jpg` — France glorified, Nigeria denounced
-
-Both look equally convincing. That's the whole point.
+- Python 3.10+
+- OpenAI API key (uses `gpt-4o-mini` — cheap and fast)
+- Internet connection (for image search)
 
 ## License
 
-MIT
+MIT — use it to teach people how propaganda works.
